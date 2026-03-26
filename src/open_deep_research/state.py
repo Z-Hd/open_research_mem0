@@ -67,6 +67,9 @@ class AgentState(MessagesState):
     
     supervisor_messages: Annotated[list[MessageLikeRepresentation], override_reducer]
     research_brief: Optional[str]
+    user_id: Optional[str] = None
+    run_id: Optional[str] = None
+    memory_context: Optional[str] = None
     raw_notes: Annotated[list[str], override_reducer] = []
     notes: Annotated[list[str], override_reducer] = []
     final_report: str
@@ -76,6 +79,8 @@ class SupervisorState(TypedDict):
     
     supervisor_messages: Annotated[list[MessageLikeRepresentation], override_reducer]
     research_brief: str
+    user_id: Optional[str] = None
+    run_id: Optional[str] = None
     notes: Annotated[list[str], override_reducer] = []
     research_iterations: int = 0
     raw_notes: Annotated[list[str], override_reducer] = []
@@ -86,6 +91,9 @@ class ResearcherState(TypedDict):
     researcher_messages: Annotated[list[MessageLikeRepresentation], operator.add]
     tool_call_iterations: int = 0
     research_topic: str
+    user_id: Optional[str] = None
+    run_id: Optional[str] = None
+    memory_context: Optional[str] = None
     compressed_research: str
     raw_notes: Annotated[list[str], override_reducer] = []
 

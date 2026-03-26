@@ -231,6 +231,253 @@ class Configuration(BaseModel):
             }
         }
     )
+    # Memory configuration
+    memory_enabled: bool = Field(
+        default=False,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": False,
+                "description": "Whether to enable the Mem0-backed memory layer for long-term and session memory."
+            }
+        }
+    )
+    memory_mode: str = Field(
+        default="platform",
+        metadata={
+            "x_oap_ui_config": {
+                "type": "select",
+                "default": "platform",
+                "description": "Mem0 backend mode.",
+                "options": [
+                    {"label": "Platform", "value": "platform"},
+                    {"label": "OSS", "value": "oss"},
+                ]
+            }
+        }
+    )
+    memory_namespace: str = Field(
+        default="odr",
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "default": "odr",
+                "description": "Application namespace prefix used when deriving a default memory user ID."
+            }
+        }
+    )
+    memory_tenant: str = Field(
+        default="default",
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "default": "default",
+                "description": "Tenant or workspace segment used when deriving a default memory user ID."
+            }
+        }
+    )
+    memory_user_id: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "Stable user namespace for long-term memory. If omitted, a local default is derived."
+            }
+        }
+    )
+    memory_run_id: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "Optional fixed run ID for session memory. If omitted, one is generated per run."
+            }
+        }
+    )
+    memory_top_k: int = Field(
+        default=5,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "number",
+                "default": 5,
+                "min": 1,
+                "max": 20,
+                "description": "Maximum number of memories to recall per search."
+            }
+        }
+    )
+    memory_search_threshold: float = Field(
+        default=0.6,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "number",
+                "default": 0.6,
+                "description": "Minimum score threshold for recalled memories when supported by the backend."
+            }
+        }
+    )
+    memory_auto_recall: bool = Field(
+        default=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": True,
+                "description": "Whether to automatically recall relevant memories before key research steps."
+            }
+        }
+    )
+    memory_auto_capture: bool = Field(
+        default=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": True,
+                "description": "Whether to automatically capture session memories during the research workflow."
+            }
+        }
+    )
+    memory_debug: bool = Field(
+        default=False,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": False,
+                "description": "Whether to emit detailed memory recall and capture logs for debugging."
+            }
+        }
+    )
+    memory_capture_long_term: bool = Field(
+        default=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": True,
+                "description": "Whether to promote a small amount of durable information into long-term memory after the final report."
+            }
+        }
+    )
+    memory_enable_agent_scope: bool = Field(
+        default=False,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": False,
+                "description": "Whether to enable agent-scoped memory for stable graph roles."
+            }
+        }
+    )
+    memory_supervisor_agent_id: str = Field(
+        default="research_supervisor",
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "default": "research_supervisor",
+                "description": "Stable agent_id used for supervisor role memory."
+            }
+        }
+    )
+    memory_researcher_agent_id: str = Field(
+        default="research_worker",
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "default": "research_worker",
+                "description": "Stable agent_id used for researcher role memory."
+            }
+        }
+    )
+    memory_writer_agent_id: str = Field(
+        default="report_writer",
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "default": "report_writer",
+                "description": "Stable agent_id used for report writer memory."
+            }
+        }
+    )
+    memory_capture_supervisor_agent: bool = Field(
+        default=False,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": False,
+                "description": "Whether to capture supervisor role memory into agent scope."
+            }
+        }
+    )
+    memory_capture_researcher_agent: bool = Field(
+        default=False,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": False,
+                "description": "Whether to capture researcher role memory into agent scope."
+            }
+        }
+    )
+    memory_capture_writer_agent: bool = Field(
+        default=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "boolean",
+                "default": True,
+                "description": "Whether to capture report writer role memory into agent scope."
+            }
+        }
+    )
+    mem0_api_key: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "Mem0 API key for platform mode. Falls back to MEM0_API_KEY."
+            }
+        }
+    )
+    mem0_host: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "Optional Mem0 API host override."
+            }
+        }
+    )
+    mem0_org_id: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "Optional Mem0 organization ID."
+            }
+        }
+    )
+    mem0_project_id: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "Optional Mem0 project ID."
+            }
+        }
+    )
+    mem0_oss_config: Optional[str] = Field(
+        default=None,
+        optional=True,
+        metadata={
+            "x_oap_ui_config": {
+                "type": "text",
+                "description": "JSON string for OSS Mem0 configuration when memory_mode is set to oss."
+            }
+        }
+    )
 
 
     @classmethod

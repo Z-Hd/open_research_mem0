@@ -1,6 +1,8 @@
 """Main LangGraph implementation for the Deep Research agent."""
 
 import asyncio
+import json
+import logging
 from typing import Literal
 
 from langchain.chat_models import init_chat_model
@@ -18,6 +20,16 @@ from langgraph.types import Command
 
 from open_deep_research.configuration import (
     Configuration,
+)
+from open_deep_research.memory import (
+    append_memory_context,
+    capture_agent_memory,
+    capture_long_term_memory,
+    capture_session_memory,
+    recall_scoped_memories,
+    resolve_agent_id,
+    resolve_run_id,
+    resolve_user_id,
 )
 from open_deep_research.prompts import (
     clarify_with_user_instructions,
@@ -56,6 +68,67 @@ from open_deep_research.utils import (
 configurable_model = init_chat_model(
     configurable_fields=("model", "max_tokens", "api_key"),
 )
+logger = logging.getLogger(__name__)
+
+
+def _extract_json_payload(content: str) -> dict:
+    """Extract a JSON object from raw model content when possible."""
+    text = content.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            text = "\n".join(lines[1:-1]).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            return json.loads(text[start:end + 1])
+        raise
+
+
+async def _invoke_clarification_with_fallback(prompt_content: str, model_config: dict, configurable: Configuration) -> ClarifyWithUser:
+    """Invoke clarification model, with graceful fallback for non-JSON providers."""
+    clarification_model = (
+        configurable_model
+        .with_structured_output(ClarifyWithUser)
+        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
+        .with_config(model_config)
+    )
+
+    try:
+        return await clarification_model.ainvoke([HumanMessage(content=prompt_content)])
+    except Exception as exc:
+        logger.warning("Structured clarification output failed, falling back to raw parsing: %s", exc)
+        raw_response = await configurable_model.with_config(model_config).ainvoke([HumanMessage(content=prompt_content)])
+        parsed = _extract_json_payload(str(raw_response.content))
+        return ClarifyWithUser(**parsed)
+
+
+async def _invoke_research_question_with_fallback(prompt_content: str, model_config: dict, configurable: Configuration) -> ResearchQuestion:
+    """Invoke research brief generation, tolerating plain-text fallbacks."""
+    research_model = (
+        configurable_model
+        .with_structured_output(ResearchQuestion)
+        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
+        .with_config(model_config)
+    )
+
+    try:
+        return await research_model.ainvoke([HumanMessage(content=prompt_content)])
+    except Exception as exc:
+        logger.warning("Structured research brief output failed, falling back to raw text parsing: %s", exc)
+        raw_response = await configurable_model.with_config(model_config).ainvoke([HumanMessage(content=prompt_content)])
+        content = str(raw_response.content).strip()
+        try:
+            parsed = _extract_json_payload(content)
+            if isinstance(parsed, dict) and parsed.get("research_brief"):
+                return ResearchQuestion(**parsed)
+        except Exception:
+            pass
+        return ResearchQuestion(research_brief=content)
 
 async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Command[Literal["write_research_brief", "__end__"]]:
     """Analyze user messages and ask clarifying questions if the research scope is unclear.
@@ -72,9 +145,24 @@ async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Comman
     """
     # Step 1: Check if clarification is enabled in configuration
     configurable = Configuration.from_runnable_config(config)
+    user_id = resolve_user_id(configurable, state.get("user_id"))
+    run_id = resolve_run_id(configurable, state.get("run_id"))
+    memory_context, _ = await recall_scoped_memories(
+        configurable,
+        query=get_buffer_string(state.get("messages", [])),
+        user_id=user_id,
+        run_id=run_id,
+        include_user=True,
+        include_agent=False,
+        include_session=False,
+    )
+
     if not configurable.allow_clarification:
         # Skip clarification step and proceed directly to research
-        return Command(goto="write_research_brief")
+        return Command(
+            goto="write_research_brief",
+            update={"user_id": user_id, "run_id": run_id, "memory_context": memory_context},
+        )
     
     # Step 2: Prepare the model for structured clarification analysis
     messages = state["messages"]
@@ -85,33 +173,36 @@ async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Comman
         "tags": ["langsmith:nostream"]
     }
     
-    # Configure model with structured output and retry logic
-    clarification_model = (
-        configurable_model
-        .with_structured_output(ClarifyWithUser)
-        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
-        .with_config(model_config)
-    )
-    
     # Step 3: Analyze whether clarification is needed
     prompt_content = clarify_with_user_instructions.format(
         messages=get_buffer_string(messages), 
         date=get_today_str()
     )
-    response = await clarification_model.ainvoke([HumanMessage(content=prompt_content)])
+    prompt_content = append_memory_context(prompt_content, memory_context)
+    response = await _invoke_clarification_with_fallback(prompt_content, model_config, configurable)
     
     # Step 4: Route based on clarification analysis
     if response.need_clarification:
         # End with clarifying question for user
         return Command(
             goto=END, 
-            update={"messages": [AIMessage(content=response.question)]}
+            update={
+                "messages": [AIMessage(content=response.question)],
+                "user_id": user_id,
+                "run_id": run_id,
+                "memory_context": memory_context,
+            }
         )
     else:
         # Proceed to research with verification message
         return Command(
             goto="write_research_brief", 
-            update={"messages": [AIMessage(content=response.verification)]}
+            update={
+                "messages": [AIMessage(content=response.verification)],
+                "user_id": user_id,
+                "run_id": run_id,
+                "memory_context": memory_context,
+            }
         )
 
 
@@ -131,6 +222,19 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
     """
     # Step 1: Set up the research model for structured output
     configurable = Configuration.from_runnable_config(config)
+    user_id = resolve_user_id(configurable, state.get("user_id"))
+    run_id = resolve_run_id(configurable, state.get("run_id"))
+    supervisor_agent_id = resolve_agent_id(configurable, "supervisor")
+    memory_context, _ = await recall_scoped_memories(
+        configurable,
+        query=get_buffer_string(state.get("messages", [])),
+        user_id=user_id,
+        run_id=run_id,
+        include_user=True,
+        include_agent=bool(supervisor_agent_id),
+        include_session=False,
+        agent_id=supervisor_agent_id,
+    )
     research_model_config = {
         "model": configurable.research_model,
         "max_tokens": configurable.research_model_max_tokens,
@@ -138,20 +242,25 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
         "tags": ["langsmith:nostream"]
     }
     
-    # Configure model for structured research question generation
-    research_model = (
-        configurable_model
-        .with_structured_output(ResearchQuestion)
-        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
-        .with_config(research_model_config)
-    )
-    
     # Step 2: Generate structured research brief from user messages
     prompt_content = transform_messages_into_research_topic_prompt.format(
         messages=get_buffer_string(state.get("messages", [])),
         date=get_today_str()
     )
-    response = await research_model.ainvoke([HumanMessage(content=prompt_content)])
+    prompt_content = append_memory_context(prompt_content, memory_context)
+    response = await _invoke_research_question_with_fallback(
+        prompt_content,
+        research_model_config,
+        configurable,
+    )
+
+    await capture_session_memory(
+        configurable,
+        user_id=user_id,
+        run_id=run_id,
+        stage="research_brief",
+        content=f"Research brief:\n{response.research_brief}",
+    )
     
     # Step 3: Initialize supervisor with research brief and instructions
     supervisor_system_prompt = lead_researcher_prompt.format(
@@ -164,6 +273,9 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
         goto="research_supervisor", 
         update={
             "research_brief": response.research_brief,
+            "user_id": user_id,
+            "run_id": run_id,
+            "memory_context": memory_context,
             "supervisor_messages": {
                 "type": "override",
                 "value": [
@@ -191,6 +303,9 @@ async def supervisor(state: SupervisorState, config: RunnableConfig) -> Command[
     """
     # Step 1: Configure the supervisor model with available tools
     configurable = Configuration.from_runnable_config(config)
+    user_id = resolve_user_id(configurable, state.get("user_id"))
+    run_id = resolve_run_id(configurable, state.get("run_id"))
+    supervisor_agent_id = resolve_agent_id(configurable, "supervisor")
     research_model_config = {
         "model": configurable.research_model,
         "max_tokens": configurable.research_model_max_tokens,
@@ -211,14 +326,39 @@ async def supervisor(state: SupervisorState, config: RunnableConfig) -> Command[
     
     # Step 2: Generate supervisor response based on current context
     supervisor_messages = state.get("supervisor_messages", [])
-    response = await research_model.ainvoke(supervisor_messages)
+    recall_query = "\n".join(
+        filter(
+            None,
+            [
+                state.get("research_brief", ""),
+                get_buffer_string(supervisor_messages),
+            ],
+        )
+    )
+    memory_context, _ = await recall_scoped_memories(
+        configurable,
+        query=recall_query,
+        user_id=user_id,
+        run_id=run_id,
+        include_user=True,
+        include_agent=bool(supervisor_agent_id),
+        include_session=True,
+        agent_id=supervisor_agent_id,
+    )
+
+    invocation_messages = supervisor_messages
+    if memory_context:
+        invocation_messages = [SystemMessage(content=f"Use these stored memories as context when relevant.\n{memory_context}")] + supervisor_messages
+    response = await research_model.ainvoke(invocation_messages)
     
     # Step 3: Update state and proceed to tool execution
     return Command(
         goto="supervisor_tools",
         update={
             "supervisor_messages": [response],
-            "research_iterations": state.get("research_iterations", 0) + 1
+            "research_iterations": state.get("research_iterations", 0) + 1,
+            "user_id": user_id,
+            "run_id": run_id,
         }
     )
 
@@ -253,6 +393,16 @@ async def supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Co
     
     # Exit if any termination condition is met
     if exceeded_allowed_iterations or no_tool_calls or research_complete_tool_call:
+        await capture_agent_memory(
+            configurable,
+            role="supervisor",
+            agent_id=resolve_agent_id(configurable, "supervisor"),
+            stage="supervisor_completion",
+            content=(
+                f"Research brief:\n{state.get('research_brief', '')}\n\n"
+                f"Supervisor messages:\n{get_buffer_string(supervisor_messages)}"
+            ),
+        )
         return Command(
             goto=END,
             update={
@@ -297,7 +447,9 @@ async def supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Co
                     "researcher_messages": [
                         HumanMessage(content=tool_call["args"]["research_topic"])
                     ],
-                    "research_topic": tool_call["args"]["research_topic"]
+                    "research_topic": tool_call["args"]["research_topic"],
+                    "user_id": state.get("user_id"),
+                    "run_id": state.get("run_id"),
                 }, config) 
                 for tool_call in allowed_conduct_research_calls
             ]
@@ -378,7 +530,29 @@ async def researcher(state: ResearcherState, config: RunnableConfig) -> Command[
     """
     # Step 1: Load configuration and validate tool availability
     configurable = Configuration.from_runnable_config(config)
+    user_id = resolve_user_id(configurable, state.get("user_id"))
+    run_id = resolve_run_id(configurable, state.get("run_id"))
+    researcher_agent_id = resolve_agent_id(configurable, "researcher")
     researcher_messages = state.get("researcher_messages", [])
+    recall_query = "\n".join(
+        filter(
+            None,
+            [
+                state.get("research_topic", ""),
+                get_buffer_string(researcher_messages),
+            ],
+        )
+    )
+    memory_context, _ = await recall_scoped_memories(
+        configurable,
+        query=recall_query,
+        user_id=user_id,
+        run_id=run_id,
+        include_user=True,
+        include_agent=bool(researcher_agent_id),
+        include_session=True,
+        agent_id=researcher_agent_id,
+    )
     
     # Get all available research tools (search, MCP, think_tool)
     tools = await get_all_tools(config)
@@ -411,7 +585,10 @@ async def researcher(state: ResearcherState, config: RunnableConfig) -> Command[
     )
     
     # Step 3: Generate researcher response with system context
-    messages = [SystemMessage(content=researcher_prompt)] + researcher_messages
+    messages = [SystemMessage(content=researcher_prompt)]
+    if memory_context:
+        messages.append(SystemMessage(content=f"Use these stored memories as context when relevant.\n{memory_context}"))
+    messages += researcher_messages
     response = await research_model.ainvoke(messages)
     
     # Step 4: Update state and proceed to tool execution
@@ -419,7 +596,10 @@ async def researcher(state: ResearcherState, config: RunnableConfig) -> Command[
         goto="researcher_tools",
         update={
             "researcher_messages": [response],
-            "tool_call_iterations": state.get("tool_call_iterations", 0) + 1
+            "tool_call_iterations": state.get("tool_call_iterations", 0) + 1,
+            "user_id": user_id,
+            "run_id": run_id,
+            "memory_context": memory_context,
         }
     )
 
@@ -557,6 +737,24 @@ async def compress_research(state: ResearcherState, config: RunnableConfig):
             ])
             
             # Return successful compression result
+            await capture_session_memory(
+                configurable,
+                user_id=resolve_user_id(configurable, state.get("user_id")),
+                run_id=resolve_run_id(configurable, state.get("run_id")),
+                stage="compressed_research",
+                content=str(response.content),
+            )
+            await capture_agent_memory(
+                configurable,
+                role="researcher",
+                agent_id=resolve_agent_id(configurable, "researcher"),
+                stage="compressed_research",
+                content=(
+                    f"Research topic:\n{state.get('research_topic', '')}\n\n"
+                    f"Researcher messages:\n{get_buffer_string(researcher_messages)}\n\n"
+                    f"Compressed research:\n{str(response.content)}"
+                ),
+            )
             return {
                 "compressed_research": str(response.content),
                 "raw_notes": [raw_notes_content]
@@ -624,6 +822,19 @@ async def final_report_generation(state: AgentState, config: RunnableConfig):
     
     # Step 2: Configure the final report generation model
     configurable = Configuration.from_runnable_config(config)
+    user_id = resolve_user_id(configurable, state.get("user_id"))
+    run_id = resolve_run_id(configurable, state.get("run_id"))
+    writer_agent_id = resolve_agent_id(configurable, "writer")
+    memory_context, _ = await recall_scoped_memories(
+        configurable,
+        query=state.get("research_brief", "") or get_buffer_string(state.get("messages", [])),
+        user_id=user_id,
+        run_id=run_id,
+        include_user=True,
+        include_agent=bool(writer_agent_id),
+        include_session=True,
+        agent_id=writer_agent_id,
+    )
     writer_model_config = {
         "model": configurable.final_report_model,
         "max_tokens": configurable.final_report_model_max_tokens,
@@ -645,16 +856,47 @@ async def final_report_generation(state: AgentState, config: RunnableConfig):
                 findings=findings,
                 date=get_today_str()
             )
+            final_report_prompt = append_memory_context(final_report_prompt, memory_context)
             
             # Generate the final report
             final_report = await configurable_model.with_config(writer_model_config).ainvoke([
                 HumanMessage(content=final_report_prompt)
             ])
+
+            await capture_session_memory(
+                configurable,
+                user_id=user_id,
+                run_id=run_id,
+                stage="final_report",
+                content=str(final_report.content),
+            )
+            await capture_long_term_memory(
+                configurable,
+                user_id=user_id,
+                stage="final_report",
+                content=(
+                    f"User research context:\n{get_buffer_string(state.get('messages', []))}\n\n"
+                    f"Final report:\n{str(final_report.content)}"
+                ),
+            )
+            await capture_agent_memory(
+                configurable,
+                role="writer",
+                agent_id=writer_agent_id,
+                stage="final_report",
+                content=(
+                    f"Research brief:\n{state.get('research_brief', '')}\n\n"
+                    f"Final report:\n{str(final_report.content)}"
+                ),
+            )
             
             # Return successful report generation
             return {
                 "final_report": final_report.content, 
                 "messages": [final_report],
+                "user_id": user_id,
+                "run_id": run_id,
+                "memory_context": memory_context,
                 **cleared_state
             }
             
